@@ -245,8 +245,8 @@
             proxied through the Worker so downloads work even when the source
             blocks cross-origin traffic. Built with native per-site resolvers and
             an OpenGraph fallback that covers any site that exposes media
-            metadata. YouTube signatures are deciphered in your browser using
-            YouTube's own player code, so it keeps working across updates.
+            metadata. All downloads stream through this site so they work even
+            when the source blocks cross-origin traffic.
           </p>
         </div>
         <div>
@@ -265,7 +265,6 @@
       </div>
     </footer>
 
-    <script src="/youtube-cipher.js"></script>
     <script>
       const TOKEN = "dud-7Kx2-Qm9v-Lp4r";
       const SAMPLES = [
@@ -391,43 +390,38 @@
           <div class="rbody">
             <h3>${esc(r.title || "Untitled")}</h3>
             <div class="rmeta">${meta}</div>
-            <div id="prep"></div>
             <div class="formats" id="formats"></div>
           </div></div>`;
       }
       async function wireResult(r) {
         const fmtsEl = $("formats");
-        const isYt = r.site === "youtube" && YT.needsCipher(r);
-        let deciphered = null, decErr = null;
-        if (isYt) {
-          $("prep").innerHTML = '<div class="status" style="max-width:none;margin:0 0 14px"><span class="spin"></span><span>Preparing download URLs…</span></div>';
-          try {
-            deciphered = {};
-            for (const m of r.media) deciphered[m.itag] = await YT.decipher(m, r.youtube.playerJsUrl);
-          } catch (e) { decErr = e.message; }
-          $("prep").innerHTML = "";
-        }
-        if (isYt && decErr) {
-          $("prep").innerHTML = '<div class="status err" style="max-width:none;margin:0 0 14px"><span>Couldn\'t decipher YouTube signature: ' + esc(decErr) + '. Try again — YouTube rotates this occasionally.</span></div>';
-        }
+        const directOnly = r.site === "tiktok";
         fmtsEl.innerHTML = (r.media || []).map((m, i) => {
-          const finalUrl = isYt && deciphered ? deciphered[m.itag] : m.url;
-          const ready = !isYt || deciphered;
           const va = m.hasAudio === false ? " · video only" : "";
           return `<div class="fmt"><div class="fmt-l"><span class="fmt-q">${esc(m.quality || m.type)}</span>` +
             `<span class="fmt-t">${esc((m.mimeType||"").split(";")[0] || m.type)} · .${esc(m.ext)}${va}</span></div>` +
-            `<div class="fmt-r">${ready && finalUrl ? dlBtns(finalUrl, safeName(r.title) + "-" + (m.quality||m.type) + "." + m.ext) : ""}</div></div>`;
+            `<div class="fmt-r">${m.url ? dlBtns(m.url, safeName(r.title) + "-" + (m.quality||m.type) + "." + m.ext, {directOnly}) : ""}</div></div>`;
         }).join("");
       }
-      function dlBtns(finalUrl, filename) {
-        return `<a class="btn sm ghost" href="${esc(finalUrl)}" target="_blank" rel="noopener">Open</a>` +
-          `<a class="btn sm" href="${esc(proxyUrl(finalUrl, filename))}" target="_blank" rel="noopener" download>Download</a>`;
+      function dlBtns(finalUrl, filename, opts) {
+        // Some source CDNs (TikTok's webapp-prime) block datacenter IPs, so proxying
+        // through our Worker 403s. For those, hand the browser the direct CDN URL —
+        // the user's residential IP can fetch it, and the link still originates from
+        // our site with a download attribute. Everything else streams through /api/proxy
+        // on our domain.
+        const directOnly = opts && opts.directOnly;
+        const href = directOnly ? finalUrl : proxyUrl(finalUrl, filename);
+        const open = `<a class="btn sm ghost" href="${esc(finalUrl)}" target="_blank" rel="noopener">Open</a>`;
+        const dl = `<a class="btn sm" href="${esc(href)}" ${directOnly ? 'download="' + esc(filename) + '"' : 'target="_blank" rel="noopener" download'}>Download</a>`;
+        return open + dl;
       }
       function mediaBtn(it, i) {
         const u = it.media && it.media[0] && it.media[0].url;
         const ext = (it.media && it.media[0] && it.media[0].ext) || "mp4";
         if (!u) return "";
-        return `<a class="btn sm" href="${esc(proxyUrl(u, "media-" + (i+1) + "." + ext))}" target="_blank" rel="noopener" download>↓</a>`;
+        const directOnly = it.site === "tiktok";
+        const href = directOnly ? u : proxyUrl(u, "media-" + (i+1) + "." + ext);
+        return `<a class="btn sm" href="${esc(href)}" ${directOnly?'download="media-'+(i+1)+'.'+ext+'"':'target="_blank" rel="noopener" download'}>↓</a>`;
       }
       function wireGallery(r) { /* links are static hrefs */ }
 

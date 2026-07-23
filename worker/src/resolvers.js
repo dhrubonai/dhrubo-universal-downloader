@@ -39,8 +39,18 @@ export function detectSite(url) {
 }
 
 // ---------- TIKTOK ----------
+// Our own native resolver: scrape the video page's __UNIVERSAL_DATA_FOR_REHYDRATION__
+// JSON blob to get the no-watermark playAddr, title, author, thumbnail, stats.
+// Fully self-contained — no tikwm, no quota. tikwm is a fallback only.
 export async function resolveTiktok(url) {
-  // tikwm handles single posts, slides, and watermark-free direct URLs.
+  // Try the native page-scrape first (our own code, no quota).
+  try {
+    const native = await resolveTiktokNative(url);
+    if (native) return native;
+  } catch (e) {
+    // fall through to tikwm
+  }
+  // Fallback: tikwm single-video endpoint.
   const apiUrl = `${TIKWM}/?url=${encodeURIComponent(url)}`;
   const data = await fetchJson(apiUrl, {
     headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json" },
@@ -50,7 +60,6 @@ export async function resolveTiktok(url) {
   }
   const d = data.data;
   if (Array.isArray(d.images) && d.images.length) {
-    // Image/slide post
     return {
       type: "gallery",
       title: d.title,
@@ -84,6 +93,67 @@ export async function resolveTiktok(url) {
     duration: d.duration,
     plays: humanCount(d.play_count),
     likes: humanCount(d.digg_count),
+    media,
+    site: "tiktok",
+    source: url,
+  };
+}
+
+// Native TikTok resolver — parse __UNIVERSAL_DATA_FOR_REHYDRATION__ from the page.
+async function resolveTiktokNative(url) {
+  const page = await fetchText(url, {
+    headers: {
+      "User-Agent":
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+      Accept: "text/html,application/xhtml+xml",
+      "Accept-Language": "en-US,en;q=0.9",
+    },
+  });
+  const marker = '__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">';
+  const idx = page.text.indexOf(marker);
+  if (idx === -1) return null;
+  const start = idx + marker.length;
+  const end = page.text.indexOf("</script>", start);
+  if (end === -1) return null;
+  const jsonStr = page.text.slice(start, end);
+  const data = safeJson(jsonStr);
+  if (!data) return null;
+  const item =
+    data?.__DEFAULT_SCOPE__?.["webapp.video-detail"]?.itemInfo?.itemStruct;
+  if (!item || !item.video) return null;
+  const v = item.video;
+  const playAddr =
+    v.playAddr ||
+    (Array.isArray(v.playAddrList) ? v.playAddrList[0] : null) ||
+    (v.bitrateInfo?.[0]?.PlayAddr?.UrlList?.[0]);
+  if (!playAddr) return null;
+  const media = [{ url: playAddr, ext: "mp4", quality: "HD", type: "video", mimeType: "video/mp4" }];
+  // Add lower-bitrate options from bitrateInfo if present.
+  if (Array.isArray(v.bitrateInfo)) {
+    for (const b of v.bitrateInfo.slice(1, 3)) {
+      const u = b?.PlayAddr?.UrlList?.[0];
+      if (u && u !== playAddr) {
+        media.push({
+          url: u,
+          ext: "mp4",
+          quality: `${b.PlayAddr?.Height || "?"}p`,
+          type: "video",
+          mimeType: "video/mp4",
+        });
+      }
+    }
+  }
+  if (item.music?.playUrl) {
+    media.push({ url: item.music.playUrl, ext: "mp3", quality: "audio", type: "audio", mimeType: "audio/mpeg" });
+  }
+  return {
+    type: "video",
+    title: item.desc || "TikTok video",
+    uploader: item.author?.nickname || item.author?.uniqueId,
+    thumbnail: v.cover || v.originCover,
+    duration: v.duration ? Math.round(v.duration / 1000) : undefined,
+    plays: humanCount(item.stats?.playCount),
+    likes: humanCount(item.stats?.diggCount),
     media,
     site: "tiktok",
     source: url,
@@ -152,118 +222,111 @@ function formatTiktokProfile(data, username) {
   };
 }
 
-// ---------- YOUTUBE ----------
-// We parse the watch page's ytInitialPlayerResponse for streamingData. YouTube
-// ciphers stream URLs (signatureCipher + n param) and rotates the transform
-// function in base.js regularly. Rather than maintain a fragile in-Worker
-// decipherer (Workers can't eval/Function() the extracted JS anyway), we return
-// the raw cipher data + the player base.js URL, and the browser deciphers it
-// client-side where a full JS engine is available. This keeps downloads working
-// across player rotations with no Worker redeploy.
+// ---------- YOUTUBE (our own innertube client — direct pre-signed URLs) ----------
+// We call YouTube's innertube /player endpoint with the ANDROID client, which
+// returns DIRECT pre-signed googlevideo.com URLs (no signatureCipher, no n-param
+// deciphering needed). This avoids scraping www.youtube.com (which 429-throttles
+// datacenter IPs) and avoids any third-party resolver. Pure fetch, our own code.
+// Fallbacks: ANDROID_VR, then IOS clients if ANDROID ever fails.
+const YT_CLIENTS = [
+  {
+    name: "ANDROID",
+    context: { client: { clientName: "ANDROID", clientVersion: "20.13.41", androidSdkVersion: 34, hl: "en", gl: "US" } },
+    ua: "com.google.android.youtube/20.13.41 (Linux; U; Android 14; SM-S908U) gzip",
+    key: "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
+  },
+  {
+    name: "ANDROID_VR",
+    context: { client: { clientName: "ANDROID_VR", clientVersion: "1.60.35", androidSdkVersion: 32, hl: "en", gl: "US" } },
+    ua: "com.google.android.apps.youtube.vr.oculus/1.60.35 (Linux; U; Android 12; SM-G973F) gzip",
+    key: "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
+  },
+  {
+    name: "IOS",
+    context: { client: { clientName: "IOS", clientVersion: "20.13.41", deviceMake: "Apple", deviceModel: "iPhone16,2", hl: "en", gl: "US" } },
+    ua: "com.google.ios.youtube/20.13.41 (iPhone16,2; U; CPU iOS 18_5_0 like Mac OS X)",
+    key: "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj4yIE",
+  },
+];
+
 export async function resolveYoutube(url) {
   const videoId = extractYoutubeId(url);
   if (!videoId) throw new Error("Could not parse YouTube video ID");
 
-  let page, pageText;
-  const watchUrl = `https://www.youtube.com/watch?v=${videoId}&has_verified=1&hl=en&gl=US`;
-  const fetchOpts = {
-    headers: {
-      "User-Agent":
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-      "Accept-Language": "en-US,en;q=0.9",
-      "sec-fetch-dest": "document",
-      "sec-fetch-mode": "navigate",
-      "sec-fetch-site": "none",
-      "upgrade-insecure-requests": "1",
-    },
-  };
-  // YouTube sometimes 429s datacenter IPs; retry once with a small delay.
-  let lastErr;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  let lastErr = null;
+  for (const c of YT_CLIENTS) {
     try {
-      page = await fetchText(watchUrl, fetchOpts);
-      pageText = page.text;
-      break;
+      const body = { context: c.context, videoId };
+      const r = await fetch(
+        `https://www.youtube.com/youtubei/v1/player?key=${c.key}&prettyPrint=false`,
+        {
+          method: "POST",
+          headers: { "User-Agent": c.ua, "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }
+      );
+      if (!r.ok) { lastErr = new Error(`HTTP ${r.status}`); continue; }
+      const j = await r.json();
+      const ps = j.playabilityStatus;
+      if (!j.streamingData || (ps && ps.status !== "OK" && ps.status !== "LIVE_STREAM_OFFLINE")) {
+        lastErr = new Error(ps?.reason || ps?.messages?.[0] || "YouTube: video not playable");
+        continue;
+      }
+      const sd = j.streamingData;
+      const vd = j.videoDetails || {};
+      const formats = [...(sd.formats || []), ...(sd.adaptiveFormats || [])];
+      if (!formats.length) { lastErr = new Error("YouTube: no formats returned"); continue; }
+
+      // Build a useful subset: muxed mp4 (audio+video) first, then best few
+      // video-only mp4, then best audio. All URLs are direct (no cipher).
+      const combined = formats
+        .filter((f) => (f.mimeType || "").includes("mp4") && f.audioQuality)
+        .sort((a, b) => (b.height || 0) - (a.height || 0));
+      const videoOnly = formats
+        .filter((f) => (f.mimeType || "").startsWith("video") && !f.audioQuality && (f.mimeType || "").includes("mp4"))
+        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))
+        .slice(0, 4);
+      const audioOnly = formats
+        .filter((f) => (f.mimeType || "").startsWith("audio"))
+        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))
+        .slice(0, 2);
+      const picked = [...combined, ...videoOnly, ...audioOnly];
+
+      const media = picked.map((f) => {
+        const isAudio = (f.mimeType || "").startsWith("audio");
+        return {
+          url: f.url, // DIRECT pre-signed URL, no deciphering needed
+          ext: isAudio ? "m4a" : "mp4",
+          quality: f.qualityLabel || (isAudio ? "audio" : f.quality || "?"),
+          type: isAudio ? "audio" : "video",
+          mimeType: f.mimeType,
+          hasAudio: !!f.audioQuality,
+          itag: f.itag,
+        };
+      });
+
+      if (!media.length) { lastErr = new Error("YouTube: no usable formats"); continue; }
+
+      return {
+        type: "video",
+        title: decodeEntities(vd.title),
+        uploader: vd.author,
+        thumbnail: `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`,
+        duration: Number(vd.lengthSeconds) || undefined,
+        views: humanCount(vd.viewCount),
+        media,
+        site: "youtube",
+        source: url,
+      };
     } catch (e) {
       lastErr = e;
-      if (attempt === 0) await new Promise((r) => setTimeout(r, 800));
+      continue;
     }
   }
-  if (!pageText) {
-    throw new Error(
-      "YouTube is rate-limiting this server's IP right now. Try again in a moment, or paste a different link. (YouTube throttles datacenter IPs.)"
-    );
-  }
-
-  const marker = "ytInitialPlayerResponse";
-  const idx = pageText.indexOf(marker);
-  if (idx === -1) throw new Error("YouTube: could not read player response (video may be private/age-restricted)");
-  const eq = pageText.indexOf("=", idx);
-  const braceStart = pageText.indexOf("{", eq);
-  const jsonStr = balancedBraceSlice(pageText, braceStart);
-  if (!jsonStr) throw new Error("YouTube: could not extract player JSON");
-  const j = JSON.parse(jsonStr);
-  const sd = j.streamingData;
-  const vd = j.videoDetails || {};
-  if (!sd) {
-    const ps = j.playabilityStatus;
-    throw new Error(ps?.messages?.[0] || ps?.reason || "YouTube: no streaming data for this video");
-  }
-
-  const playerJsMatch = pageText.match(/"jsUrl":"(\/s\/player\/[^"]+\/base\.js)"/);
-  const playerJsUrl = playerJsMatch ? `https://www.youtube.com${playerJsMatch[1]}` : null;
-
-  const formats = [...(sd.formats || []), ...(sd.adaptiveFormats || [])];
-  // Build a useful subset: keep combined (audio+video) mp4s, the best few video-only
-  // mp4s, and the best audio-only. Avoid dumping all 27 adaptive variants.
-  const combined = formats
-    .filter((f) => f.url || f.signatureCipher)
-    .filter((f) => (f.mimeType || "").includes("mp4") && f.audioQuality)
-    .sort((a, b) => (b.height || 0) - (a.height || 0));
-  const videoOnly = formats
-    .filter((f) => (f.mimeType || "").startsWith("video") && !f.audioQuality)
-    .filter((f) => (f.mimeType || "").includes("mp4"))
-    .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))
-    .slice(0, 4);
-  const audioOnly = formats
-    .filter((f) => (f.mimeType || "").startsWith("audio"))
-    .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))
-    .slice(0, 2);
-  const picked = [...combined, ...videoOnly, ...audioOnly];
-
-  const media = picked.map((f) => {
-    const isAudio = (f.mimeType || "").startsWith("audio");
-    return {
-      itag: f.itag,
-      url: f.url || null,
-      signatureCipher: f.signatureCipher || null,
-      ext: isAudio ? "m4a" : "mp4",
-      quality: f.qualityLabel || (isAudio ? "audio" : f.quality || "?"),
-      type: isAudio ? "audio" : "video",
-      mimeType: f.mimeType,
-      hasAudio: !!f.audioQuality,
-      bitrate: f.bitrate,
-      contentLength: f.contentLength,
-    };
-  });
-
-  return {
-    type: "video",
-    title: decodeEntities(vd.title),
-    uploader: vd.author,
-    thumbnail: `https://i.ytimg.com/vi/${videoId}/maxresdefault.jpg`,
-    duration: Number(vd.lengthSeconds) || undefined,
-    views: humanCount(vd.viewCount),
-    media,
-    site: "youtube",
-    source: url,
-    youtube: {
-      playerJsUrl,
-      expiresInSeconds: sd.expiresInSeconds,
-      needsCipher: media.some((m) => !m.url && m.signatureCipher),
-    },
-  };
+  throw new Error(
+    (lastErr && lastErr.message) ||
+      "YouTube: could not resolve this video (all innertube clients failed). Try again in a moment."
+  );
 }
 
 function extractYoutubeId(url) {

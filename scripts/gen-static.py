@@ -6,12 +6,10 @@ import base64, json, os
 
 FILES = {
     "/index.html": "worker/public/index.html",
-    "/youtube-cipher.js": "worker/public/youtube-cipher.js",
     "/icon.svg": "worker/public/icon.svg",
 }
 CT = {
     "/index.html": "text/html; charset=utf-8",
-    "/youtube-cipher.js": "application/javascript; charset=utf-8",
     "/icon.svg": "image/svg+xml",
 }
 
