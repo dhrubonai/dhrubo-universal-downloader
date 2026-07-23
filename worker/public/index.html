@@ -476,6 +476,9 @@
       });
       $("sites").innerHTML = SITES.map(([n, s]) => `<div class="site"><div class="n">${esc(n)}</div><div class="s">${esc(s)}</div></div>`).join("");
       $("zip-btn").addEventListener("click", downloadZip);
+      // Belt-and-suspenders: also fire submit on a direct button click (some
+      // browsers/assistive tech don't synthesize a form submit event from a click).
+      $("go").addEventListener("click", (e) => { e.preventDefault(); submit(e); });
     </script>
   </body>
 </html>
