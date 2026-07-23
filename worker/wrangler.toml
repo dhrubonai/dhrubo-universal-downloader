@@ -1,0 +1,24 @@
+name = "dhrubo-universal-downloader"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Assets are bound when deploying via Pages Functions. For a pure Worker deploy
+# the UI is served from Cloudflare Pages and the API base URL is configured there.
+[assets]
+directory = "../pages/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+
+# Optional: set a custom route once you have a domain.
+# routes = [
+#   { pattern = "dl.dhrubo.dev/*", zone_name = "dhrubo.dev" }
+# ]
+
+# Observability
+[observability]
+enabled = true
+
+# Rate limiting is enforced at the edge; add a token bucket below in production.
+# [[unsafe.bindings]]
+# ...

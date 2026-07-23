@@ -1,0 +1,7 @@
+name = "Dhrubo's Universal Downloader"
+pages = "dhrubo-universal-downloader"
+account_id = "203946133d8e72aae9d391830d36575f"
+
+# Deploy the Pages frontend with the Worker as a Pages Function for a single
+# unified origin. Alternative: deploy Pages and Worker separately and set
+# VITE_API_BASE to the Worker URL in the Pages build environment.
